@@ -1,0 +1,452 @@
+INTERVIEW Q&A NOTES - TECHAVO SYSTEMS (EMBEDDED DEVELOPER)
+==========================================================
+
+Q1. Introduce yourself.
+-----------------------
+Good morning/afternoon. My name is Sayan Ghosh, and I'm a final-year Electronics and Communication Engineering student at Netaji Subhash Engineering College, Kolkata. I mainly focus on embedded firmware, writing C code for the ESP32 with FreeRTOS, and building IoT systems around it.
+
+This summer I interned at the IC Design & Fabrication Centre at Jadavpur University, where I built the firmware for a motor vibration monitor and debugged I2C and power issues. I've also built a Smart Hospital monitoring system and a UAV engine digital twin, which reached the top 10 in my college's Smart India Hackathon round.
+
+I'm interested in this role because I want to work on real embedded and IoT hardware, and I'm keen to learn more platforms like STM32.
+
+
+Q2. Tell me about FreeRTOS (tasks, queues, mutexes, semaphores, hardware watchdog).
+-------------------------------------------------------------------------------
+In simple terms, FreeRTOS lets an ESP32 run multiple independent jobs concurrently instead of cramming everything into one big loop() with delay(). Here is how I used each piece in my projects:
+
+1. Tasks:
+   - Each job runs in its own loop with a priority and stack size, pinned to a core via xTaskCreatePinnedToCore().
+   - In Smart Hospital IoT, I ran 13 application tasks on Core 1 (priorities 1-4: watchdog highest at 4, vitals/ECG/medication at 3, MQTT/bed/sensors at 2, OLED display at 1), while Wi-Fi/lwIP ran on Core 0.
+   - In the vibration monitor, acquisitionTask (Core 1, priority 3) polled the MPU6050 at 1 kHz while networkTask (Core 0, priority 1) handled slow HTTP POSTs, so network stalls didn't drop sensor samples.
+   - Tasks yield using vTaskDelay() so the scheduler can run other tasks instead of busy-waiting.
+
+2. Queues:
+   - Queues are thread-safe FIFO buffers used to pass data from one task to another safely.
+   - In Smart Hospital IoT: sensorQueue (16 items) decouples sensor tasks from displayTask; bedQueue and samplingQueue (depth 1 with xQueueOverwrite) always keep only the latest MQTT command; and offlineBufferQueue (64 items) buffers outbound MQTT telemetry during Wi-Fi/broker drops.
+
+3. Mutexes:
+   - A mutex (mutual exclusion lock) ensures only one task accesses a shared resource at a time, and supports priority inheritance (if a high-priority task waits on a low-priority task holding the mutex, the low-priority task temporarily inherits the higher priority to finish quickly).
+   - In Smart Hospital IoT: displayMutex guards I2C OLED transactions, and heartbeatMutex protects the task heartbeat timestamp table shared with watchdogTask. (For tiny multi-core shared struct updates, I used portMUX_TYPE spinlocks like telemetryMux and ringMux.)
+
+4. Binary Semaphores:
+   - Unlike a mutex (which protects a resource and has an owner), a binary semaphore is used for event signaling between tasks (0 or 1 flag).
+   - In Smart Hospital IoT: alertSemaphore signals alertTask whenever vitals or room conditions cross into an abnormal state, waking alertTask on demand instead of constant polling.
+
+5. Hardware Watchdog (TWDT):
+   - A hardware watchdog timer resets the microcontroller automatically if software hangs or gets stuck in an infinite loop.
+   - In Smart Hospital IoT, I configured the ESP-IDF Task Watchdog Timer (TWDT) for 8 seconds: every monitored task must feed its heartbeat regularly, and a priority-4 watchdogTask also audits all 12 tasks every 1 second (flagging SYSTEM_DEGRADED if any task misses a 6-second window).
+
+Quick Follow-up Cheat Notes:
+- Mutex vs Binary Semaphore?
+  -> Mutex = locking a shared resource, has ownership (same task must take and give), supports priority inheritance. Binary semaphore = signaling an event between tasks/ISRs, no ownership, no priority inheritance.
+- What is Priority Inversion?
+  -> A high-priority task gets stuck waiting for a mutex held by a low-priority task while a medium-priority task keeps preempting the low-priority one. FreeRTOS mutexes solve this via priority inheritance.
+- What happens if you call blocking delay() or busy-wait in a high-priority task?
+  -> Lower-priority tasks and the Idle task get starved, which can trip the Task Watchdog Timer (TWDT). vTaskDelay() puts the task into the Blocked state so the CPU is free.
+- Why is it called a "hardware watchdog" (vs. software watchdog)?
+  -> Because ESP-IDF's TWDT (8 s) runs on a dedicated physical timer peripheral inside the ESP32 silicon, independent of your C code and FreeRTOS scheduler. Even if the CPU or FreeRTOS freezes in an infinite loop/deadlock, the hardware timer counts down and forces a reset. In Smart Hospital IoT, I actually paired both tiers: the 8 s hardware TWDT plus a 6 s software heartbeat auditor (watchdogTask) that detects stalled tasks and displays SYSTEM_DEGRADED before the hardware reset fires.
+
+Q3. What is polling (vs. interrupts), and why did you use polling in your projects?
+---------------------------------------------------------------------------------
+Polling means the CPU or a FreeRTOS task periodically checks a pin, flag, or sensor register on a schedule to see if data or an event is ready—as opposed to a hardware interrupt (ISR), where the peripheral immediately pauses the CPU when an event happens.
+
+Trade-off (Polling vs. Interrupts):
+- Polling: Simple, predictable scheduling, avoids ISR concurrency bugs and contact-bounce interrupt storms, and stays safely inside normal FreeRTOS task context. Downside: latency up to one polling interval and periodic wakeups even when nothing changed.
+- Interrupts: Near-instant (microsecond) reaction and great for low power / sleep wakeups or rare asynchronous events. Downside: trickier to debug, cannot run heavy code/I2C/HTTP inside an ISR, and must use ISR-safe APIs (e.g. xSemaphoreGiveFromISR).
+
+How I used polling in my own projects:
+1. MPU6050 vibration monitor (1 kHz sampling): Instead of firing a GPIO interrupt 1,000 times per second, I used the MPU6050's internal hardware FIFO and polled REG_FIFO_COUNT_H every 10 ms in acquisitionTask, pulling samples in I2C bursts. That keeps exact 1 kHz timing while cutting I2C and scheduler overhead by ~10x.
+2. Smart Hospital IoT:
+   - The GPIO 13 safety button is polled in medicationTask every 20 ms (50 Hz) with 50 ms software debounce—cleanly avoiding mechanical bounce interrupts.
+   - DS18B20 1-Wire conversion (800 ms) is handled with a non-blocking state machine polled every 100 ms rather than blocking the CPU.
+
+When I would use an interrupt instead:
+- For battery-powered devices needing deep-sleep wakeup, sub-millisecond timing, or rare triggers (e.g., PIR rising edge waking a task with xTaskNotifyGiveFromISR).
+
+Q4. Tell me about I2C, UART, 1-Wire, Wi-Fi, MQTT, and HTTP/REST.
+-----------------------------------------------------------------
+1. I2C (Inter-Integrated Circuit):
+   - What it is: 2-wire synchronous, half-duplex serial bus (SDA data + SCL clock) with open-drain drivers requiring pull-up resistors (typically 4.7 kOhm to 3.3 V). Multiple devices share the bus via 7-bit addresses (100 kHz standard / 400 kHz fast) with ACK/NACK per byte.
+   - Where I used it: MPU6050 accelerometer at 0x68 (GPIO 21/22, 100 kHz, 5-sample burst reads + 9-clock recovery) in the vibration monitor, and SSD1306 OLED at 0x3C (400 kHz, mutex-guarded) in Smart Hospital IoT.
+
+2. UART (Universal Asynchronous Receiver-Transmitter):
+   - What it is: Point-to-point, full-duplex asynchronous serial link (TX->RX, RX->TX, common GND). No clock line, so both sides must agree on the exact baud rate (e.g. 115200 8N1).
+   - Where I used it: ESP32 flashing/logs and the 115200-baud interactive Serial CLI in Smart Hospital IoT (SET_HR, SET_SPO2, SET_TEMP, SIM_OFFLINE). (Also standard for GPS, GSM, and many LoRa modules.)
+
+3. 1-Wire:
+   - What it is: Single-data-wire (DQ + pull-up resistor) half-duplex protocol where every chip has a unique 64-bit ROM address, allowing multiple sensors on one GPIO.
+   - Where I used it: DS18B20 temperature sensor on GPIO 4 in Smart Hospital IoT using a non-blocking 800 ms conversion state machine and power-on-reset (-32128 / +85 C) vs open-wire fault filtering.
+
+4. Wi-Fi:
+   - What it is: 2.4 GHz wireless IP networking on the ESP32 for high-throughput LAN/internet telemetry. Higher current spikes during TX (~300+ mA peaks) compared to BLE/LoRa, requiring solid power rails.
+   - Where I used it: ESP32 station mode in both IoT projects (handled USB brownout spikes via 2 dBm TX tuning in the vibration rig, and bounded TCP write stalls at 1,500 ms with BoundedWiFiClient in Smart Hospital IoT).
+
+5. MQTT (Message Queuing Telemetry Transport):
+   - What it is: Lightweight publish/subscribe messaging over a persistent TCP connection through a central broker (port 1883 plain / 8883 TLS). Minimal header overhead and native bidirectional control (subscribe to command topics).
+   - Where I used it: Smart Hospital IoT with Adafruit IO across 10 feeds (6 live sensor feeds, hospital-events, and 3 inbound control feeds: medication-dosage, bed-angle, sampling-rate) plus 64-item offline FIFO replay.
+
+6. HTTP / REST:
+   - What it is: Stateless client-server request/response over TCP (GET/POST + JSON). Higher header overhead than MQTT, best for direct web APIs, databases, and dashboards.
+   - Where I used it: ESP32 Core-0 HTTP POSTs of 1,280-sample JSON vibration windows to FastAPI (/vibration/predict), and React dashboard REST polling (/health, /predictions, /predictions/summary).
+
+Quick Follow-up Comparisons:
+- I2C vs UART?
+  -> I2C is synchronous (shared SCL clock), multi-device by address, half-duplex. UART is asynchronous (baud-matched), 1-to-1 (TX/RX), full-duplex.
+- Why do I2C and 1-Wire need pull-up resistors?
+  -> Because devices use open-drain outputs: they can only pull the line LOW to GND and release it; the pull-up resistor brings the line back HIGH (3.3 V).
+- MQTT vs HTTP for IoT?
+  -> MQTT keeps a persistent socket with tiny packets and lets the cloud push commands down to the device anytime; HTTP is stateless request/response with larger headers, so the device must poll to receive commands.
+
+Q5. Tell me about FastAPI, SQLite, React, and Python ML basics (scikit-learn, FFT preprocessing).
+-----------------------------------------------------------------------------------------------
+Keep this high-level and connected to the end-to-end flow—you do NOT need deep ML math for an Embedded interview:
+
+1. FastAPI:
+   - What it is: A fast, lightweight Python REST API framework with automatic JSON validation (via Pydantic) and built-in Swagger API docs.
+   - How I used it: In the vibration monitor, POST /vibration/predict receives the ESP32's 1,280-sample JSON window, runs preprocessing and inference on the primary X-axis, saves the prediction, and serves GET endpoints (/health, /predictions, /predictions/summary) to the dashboard. In AERIS-TWIN, it streams 10 Hz simulated engine telemetry over REST/SSE.
+
+2. SQLite:
+   - What it is: A lightweight, single-file serverless SQL database built right into Python (no separate database server to run).
+   - How I used it: Stores every prediction record (device ID, timestamp, NORMAL/ANOMALY status, anomaly score, and 15 features) locally via SQLAlchemy in machine_health.db so history persists across server restarts.
+
+3. React:
+   - What it is: A component-based frontend UI library (paired with Vite and Recharts).
+   - How I used it: Polls the FastAPI endpoints every 7 seconds to render live machine status (NORMAL vs ANOMALY DETECTED), recent event logs, and an anomaly-score trend chart.
+
+4. FFT Preprocessing:
+   - What it is: A signal-processing step that converts a raw time-domain vibration waveform into frequencies so periodic vibration peaks become visible.
+   - How I used it: Because the CWRU training set was 12 kHz and the ESP32 sampled at 1 kHz, one shared preprocessing.py module resamples both to 800 Hz, takes 1,024-sample windows (1.28 s), removes DC offset, runs a real FFT (up to 400 Hz Nyquist), and extracts 15 summary features (time-domain like RMS/peak/kurtosis, and frequency-domain like peak frequency/spectral centroid/entropy). Sharing one file prevents training-vs-serving mismatch.
+
+5. scikit-learn (Isolation Forest & Random Forest basics):
+   - StandardScaler: Normalizes the 15 features (which have very different scales) using the training mean and standard deviation saved on disk.
+   - Isolation Forest (unsupervised anomaly detection): Trained only on healthy CWRU data—it builds random trees and flags windows that are easy to isolate from the normal cluster as anomalies (-1 vs +1), which avoids deliberately breaking a motor to collect fault labels.
+   - Random Forest (AERIS-TWIN): An ensemble of decision trees trained on labeled simulation data to classify engine fault modes and estimate synthetic RUL.
+
+If they ask how deeply you wrote the Python/ML code vs. AI assistance:
+- "My main focus was the ESP32 firmware, hardware bring-up, and end-to-end integration. For the FastAPI, React, and scikit-learn scripts I used AI tooling and docs, then tested the API pipeline and verified that training and live inference shared the exact same preprocessing."
+
+Q6. Explain the ESP32 Machine Vibration Monitoring project from hardware and firmware.
+------------------------------------------------------------------------------------
+Hardware Setup & Wiring:
+- Motor Test Rig: 12 V RS-775 DC motor powered by a 12 V / 2 A DC supply as the vibration source (we initially prototyped an L298N driver and later removed it to simplify the rig).
+- Sensor & MCU: MPU6050 3-axis accelerometer mounted on the RS-775 motor housing, wired to an ESP32 DevKit V1 over I2C:
+  - MPU6050 VCC -> ESP32 3.3 V
+  - MPU6050 GND -> ESP32 GND (common ground)
+  - MPU6050 SDA -> GPIO 21
+  - MPU6050 SCL -> GPIO 22
+  - MPU6050 AD0 -> GND (fixes I2C address at 0x68; INT pin unused since we poll the FIFO)
+- ESP32 powered/logged via USB at 115200 baud.
+
+Firmware Walkthrough (esp32_mpu6050_node.ino):
+1. Boot, Power Workaround & I2C Bring-up (setup):
+   - Waits 3 s for USB power to stabilize and disables RTC_CNTL_BROWN_OUT_REG, plus sets Wi-Fi TX power to minimum (2 dBm) in connectWiFi() so Wi-Fi transmit current spikes don't brown out laptop USB power.
+   - Runs recoverI2CBus() (9 SCL clock toggles + manual STOP) and a startup I2C address scanner to confirm 0x68 responds.
+   - Configures MPU6050 registers directly over I2C (100 kHz): wake up (0x6B), DLPF off (0x1A), sample rate 1 kHz (SMPLRT_DIV = 0x07), +/-4 g range (0x1C = 0x08 -> 1/8192 g/LSB), and enables the 1,024-byte internal hardware FIFO for X/Y/Z accel (0x6A / 0x23).
+   - Allocates a circular ring buffer (5-window allocation, 1,280 samples per window = 1.28 s at 1 kHz) and a 40 KB JSON payload buffer on heap.
+
+2. Dual-Core FreeRTOS Execution:
+   - Core 1 - acquisitionTask (Priority 3):
+     - Polls MPU6050 FIFO count (0x72) every 10 ms via vTaskDelay().
+     - Reads samples in I2C bursts capped at 5 samples (30 bytes) per transaction so it fits inside ESP32 Wire's 32-byte buffer.
+     - Reassembles big-endian MSB/LSB bytes into int16_t samples and writes them into the ring buffer protected by a portMUX_TYPE spinlock (ringMux).
+     - Tracks i2cErrorCount, confirmedFifoOverruns, and ringBufferOverflowWindows; re-initializes the MPU6050 if >10 consecutive I2C errors happen.
+     - Notifies Core 0 with xTaskNotifyGive() as soon as 1,280 samples (one window) are ready.
+   - Core 0 - networkTask (Priority 1):
+     - Wakes on ulTaskNotifyTake(), reads one 1,280-sample window from ringTail, scales int16_t to g (raw / 8192.0), formats JSON (metadata, counters, x/y/z arrays), and sends HTTP POST to FastAPI (/vibration/predict, 3 s timeout).
+     - Advances ringTail on HTTP 200/201; on HTTP/Wi-Fi failure, uses exponential backoff (up to 2 s) and drops stale windows after 5 retries or buffer pressure so sampling doesn't wedge.
+
+Key "Why?" Answers & What I'd Improve Next:
+- Why FIFO + 10 ms polling instead of 1 ms single reads? Reduces I2C and scheduler overhead ~10x while keeping 1 kHz sampling smooth.
+- Why Core 1 for acquisition and Core 0 for Wi-Fi/HTTP? Isolates time-sensitive 1 kHz I2C reads from 100-3000 ms Wi-Fi/HTTP latency.
+- What would I improve in v2? Use a proper external 3.3 V / 5 V power supply + bulk capacitor instead of disabling brownout / 2 dBm TX tuning, and send compact binary payloads (or single-axis data) instead of ~30-40 KB JSON.
+
+
+Q7. Explain the Smart Hospital IoT project from hardware and firmware.
+----------------------------------------------------------------------
+Context:
+- Built and verified in Wokwi simulation (ESP32 DevKit v4). DS18B20, PIR, OLED, servo, button, LEDs, and buzzer are wired components; PPG HR/SpO2, 5 Hz ECG, and room Temp/O2/AQI are synthesized in software for simulation.
+
+Hardware & Pinout (Wokwi Schematic):
+- DS18B20 Temperature (1-Wire): GPIO 4 (needs 4.7 kOhm pull-up on real hardware)
+- HC-SR501 PIR Motion: GPIO 27 (digital input, powered from 5 V)
+- SSD1306 128x64 OLED (I2C, 0x3C): SDA = GPIO 21, SCL = GPIO 22 (400 kHz)
+- SG90 Bed Servo (50 Hz PWM): GPIO 18 (500-2400 us pulse width)
+- Confirmation Pushbutton: GPIO 13 (INPUT_PULLUP, active-LOW)
+- Status LEDs: Green = GPIO 33, Yellow = GPIO 26, Red = GPIO 25
+- Piezo Buzzer: GPIO 14 (1200 Hz tone)
+
+Firmware Architecture (C/C++, FreeRTOS):
+1. Concurrency & Supervision (app.cpp, watchdog.cpp):
+   - 13 application tasks pinned to Core 1 (priorities 1-4; zero Arduino delay() calls, all delays use vTaskDelay()), while Wi-Fi/lwIP stays on Core 0.
+   - IPC: sensorQueue (16 items), bedQueue & samplingQueue (depth-1 xQueueOverwrite), displayMutex (OLED I2C), heartbeatMutex, alertSemaphore (binary semaphore for abnormal transitions), and telemetryMux spinlock.
+   - Dual-tier watchdog: 8 s ESP-IDF hardware TWDT + priority-4 watchdogTask checking all 12 monitored tasks every 1 s (6 s stall -> SYSTEM_DEGRADED banner).
+
+2. Sensors & Non-Blocking Acquisition (sensors.cpp):
+   - DS18B20 runs a non-blocking state machine (TEMP_IDLE -> TEMP_CONVERTING, 800 ms wait, 100 ms poll) so 1-Wire conversion never starves the watchdog, and filters cold-boot POR readings (-32128 / +85 C) separately from real open-wire disconnects.
+   - Vital/ECG/facility tasks synthesize physiological/room readings (with 115200-baud UART CLI overrides like SET_HR, SET_SPO2, SIM_OFFLINE for testing).
+
+3. Safety Actuators (bed.cpp, medication.cpp, display.cpp):
+   - Bed Servo (GPIO 18): Automatically tilts to 10 deg (normal), 45 deg (hypoxia SpO2 88-91%), or 90 deg (critical vitals) with smooth ramping; clinician can override (0-90 deg) via MQTT until clinical state changes.
+   - Medication Interlock (GPIO 13): Upward dosage ramps are slew-limited to +5 mg/hr/s (decreases apply instantly). Requests > 80 mg/hr hold at 80.0 (blinking Red LED + buzzer + OLED prompt) until GPIO 13 is pressed (50 ms debounce).
+   - OLED displays dosage/status plus a bottom ticker bar (LOGGING OFFLINE / SYSTEM DEGRADED).
+
+4. Connectivity, Adaptive Sampling & Offline FIFO (mqtt.cpp, connectivity.cpp, sampling.cpp, offline.cpp):
+   - 10 Adafruit IO feeds: 6 live medical/facility feeds, 1 hospital-events feed (alerts + 60 s summary), and 3 inbound control feeds (medication-dosage, bed-angle, sampling-rate).
+   - Adaptive sampling: 60 s cadence when normal, accelerates to 5 s when abnormal (5 s safety floor enforced during critical alerts).
+   - BoundedWiFiClient caps socket write stalls at 1,500 ms via select() (2 s MQTT timeout). On disconnect, OfflineBannerGate (10 s boot grace + 5 s debounce) triggers offline mode and routes outbound telemetry into a 64-item RAM FIFO (576 B/item, drop-newest to keep initial faults), replaying FIFO on reconnect.
+
+
+Q8. Give a basic intro to AERIS-TWIN (UAV Piston Engine Digital Twin) covering what is written on the CV.
+----------------------------------------------------------------------------------------------------------
+Basic Spoken Intro:
+- "AERIS-TWIN was a team software prototype we built for Smart India Hackathon (SIH 2026), where we placed in the top 10 in college. Since we didn't have a real UAV engine to break, we built a Python digital-twin simulation of a 4-cylinder, 1.211 L piston engine to test telemetry, fault detection, and health scoring."
+
+Line-by-Line Explanation of Every Phrase Written on the CV:
+- "Reduced-order Python simulation of a 4-cylinder, 1.211 L piston engine (thermal, combustion, lubrication, vibration)":
+  -> Instead of heavy 3D CFD/FEA simulation, we used simplified mathematical/physics equations in Python for combustion, cylinder/exhaust/oil temperatures, oil pressure, and vibration.
+- "streaming 10 Hz telemetry via FastAPI/SSE to a web & map UI":
+  -> The simulator ticks every 0.1 s (10 Hz) in FastAPI (server.py) and pushes live engine readings, alerts, and simulated flight route positions to a browser dashboard and map using Server-Sent Events (SSE).
+- "software CAN frame encoder/decoder":
+  -> A standalone Python module (telemetry/can.py) that packs and unpacks engine telemetry into standard 11-bit CAN message format (8-byte payloads, integer scaling, checksum) in software—not connected to physical CAN transceiver hardware yet.
+- "residual-based fault checks":
+  -> Compares measured sensor values against what the physics model expects at the current RPM/throttle/altitude. Looking at residuals helps separate real engine problems from a single drifting sensor (e.g., one cylinder CHT jumping while EGT and vibration stay normal).
+- "fault classification experiments & synthetic RUL estimation":
+  -> Tested scikit-learn models (Isolation Forest for anomaly scoring and Random Forest for fault classification and synthetic Remaining Useful Life estimation) on simulated engine runs.
+
+
+Q9. Embedded C Fundamentals (Paper / Whiteboard Questions).
+-----------------------------------------------------------
+1. volatile, static, const:
+   - volatile: Tells the compiler NOT to optimize reads/writes away because the value can change outside normal flow (ISR, hardware register, or another FreeRTOS task). Example: ringHead / i2cErrorCount.
+   - static: Inside a function -> keeps its value between calls. At file scope -> visible only inside that .c/.cpp file (private).
+   - const: Read-only variable (stored in Flash/RODATA on MCUs to save SRAM).
+
+2. Pointers (* and &) & Swap Function:
+   - &x gets the memory address of x; *p accesses the value at address p.
+   - Swap two integers using pointers:
+     void swap(int *a, int *b) {
+         int tmp = *a;
+         *a = *b;
+         *b = tmp;
+     }
+   - Why pointers in embedded? Pass large buffers/structs without copying (saves RAM) and let functions modify caller variables.
+
+3. Bitwise Operators (Very Common!):
+   - Set bit n:    reg |=  (1U << n);
+   - Clear bit n:  reg &= ~(1U << n);
+   - Toggle bit n: reg ^=  (1U << n);
+   - Check bit n:  if (reg & (1U << n))
+   - Combine two 8-bit I2C sensor bytes into signed 16-bit (used in MPU6050):
+     int16_t accel = (int16_t)((msb << 8) | lsb);
+
+4. Fixed-width types & Memory safety:
+   - Use uint8_t, int16_t, uint32_t (from <stdint.h>) because register/packet widths must be exact across platforms.
+   - Avoid dynamic malloc() / String concatenation inside infinite loops to prevent heap fragmentation on small SRAM (ESP32 ~320 KB usable data SRAM).
+
+
+Q10. Relays, PWM, and GPIO Safety (JD: "sensors, relays, displays, motors").
+----------------------------------------------------------------------------
+1. How do you drive a 5 V or 12 V relay from a 3.3 V ESP32 GPIO?
+   - Never connect a relay coil directly to an MCU pin (coil current exceeds GPIO limits, and turning off an inductive coil creates a high-voltage back-EMF spike that can burn the pin).
+   - Use an NPN transistor (e.g. 2N2222 / BC547) or N-channel MOSFET (plus base/gate resistor) or an optocoupled relay driver module, powered from 5 V/12 V with a common GND—and place a flyback diode (e.g. 1N4007, reverse-biased) across the relay coil to safely dissipate the inductive kickback.
+
+2. How does PWM work (and SG90 Servo vs. regular DC/LED PWM)?
+   - PWM switches a digital pin HIGH/LOW fast to control average power or encode a signal.
+   - Duty cycle (0-100%) controls LED brightness or DC motor speed.
+   - Standard hobby servos (SG90) use a fixed 50 Hz (20 ms period) signal where pulse width (~500-2400 us, i.e., ~1-2 ms) sets the angle (0-180 deg).
+
+3. Why 3.3 V logic safety matters on ESP32:
+   - ESP32 GPIOs are 3.3 V (not 5 V tolerant on raw pins), so 5 V sensor outputs should use voltage dividers or level shifters, and high-power loads go through drivers/relays.
+
+
+Q11. PCB Testing, Hardware Bring-Up & Unfamiliar MCUs/Radios (JD Specific).
+---------------------------------------------------------------------------
+1. How do you test/debug a newly assembled board before flashing full firmware?
+   - First (power OFF): inspect solder joints visually and check VCC-to-GND with a multimeter in continuity mode to make sure there is no short circuit.
+   - Power ON (current-limited if possible): check regulator voltage rails (5 V, 3.3 V) and common GND.
+   - Run a minimal smoke test: blink LED / Serial print, then run an I2C address scanner (like in my MPU6050 code) to verify sensor wiring before running complex logic.
+
+2. What have you done in EasyEDA / Proteus?
+   - Be honest: schematic capture, wiring diagrams, basic circuit simulation in Proteus, checking pin connections/footprints/DRC in EasyEDA (don't claim multi-layer high-speed PCB fabrication if you haven't done it).
+
+3. What if they ask about STM32, AVR, PIC, GSM, LoRa, or BLE (from JD, not in your CV)?
+   - "I haven't built full projects on STM32, LoRa, or BLE yet—my hands-on builds are on ESP32 and Arduino—but I'm comfortable reading datasheets, working with registers over I2C/UART/GPIO, and ramping up quickly on STM32 HAL/FreeRTOS or UART-based GSM/LoRa modules."
+
+
+Q12. Availability (2027 Grad vs. Immediate Joiner) & Smart Questions to Ask Them.
+--------------------------------------------------------------------------------
+1. Availability ("You graduate in 2027 — can you join immediately?"):
+   - Answer clearly based on your real college schedule: e.g., "I'm based here in Kolkata and can join on-site immediately as an intern (or full-time depending on my final-semester exam schedule) and convert to full-time upon finishing in 2027."
+
+2. Two smart questions to ask the interviewer at the end:
+   - "Which microcontrollers and wireless modules (like STM32, ESP32, LoRa, or BLE) are you actively using in your current projects right now?"
+   - "For someone joining at my stage, what would the first month look like—mostly firmware writing, or also hands-on hardware/PCB testing and assembly?"
+
+
+Q13. Basic Arduino Programming + Register Programming.
+------------------------------------------------------
+1. Basic Arduino Programming:
+   - Structure: setup() runs once on boot (pinMode, Serial.begin, sensor init); loop() runs forever.
+   - Essential GPIO / Analog / PWM APIs:
+     - Digital: pinMode(pin, OUTPUT | INPUT | INPUT_PULLUP); digitalWrite(pin, HIGH | LOW); digitalRead(pin);
+     - Analog (ADC): int raw = analogRead(pin); (10-bit 0-1023 on 5 V Uno; 12-bit 0-4095 on 3.3 V ESP32).
+     - PWM: analogWrite(pin, 0..255) for duty-cycle control (or ledc / ESP32Servo on ESP32).
+   - Non-blocking Blink / Timing using millis() (classic interview task — avoid delay()!):
+     unsigned long prevMs = 0;
+     void loop() {
+       unsigned long now = millis();
+       if (now - prevMs >= 500) {
+         prevMs = now;
+         digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+       }
+     }
+     (Why? delay() freezes the CPU and misses buttons/sensors; unsigned now - prevMs is rollover-safe.)
+
+2. Register-Level Programming (Two Things They Might Mean — Know Both!):
+   A. MCU Bare-Metal Registers (e.g. Arduino Uno ATmega328P / ESP32):
+      Instead of calling slow Arduino wrappers like digitalWrite(), you manipulate memory-mapped CPU registers directly with bitwise ops (faster, deterministic, exact hardware control):
+      - AVR / Arduino Uno (Port B, e.g. Pin 13 = PB5):
+        - DDRB  |=  (1 << 5);   // Set PB5 as OUTPUT (DDR = Data Direction Register)
+        - PORTB |=  (1 << 5);   // Set PB5 HIGH
+        - PORTB &= ~(1 << 5);   // Set PB5 LOW
+        - PORTB ^=  (1 << 5);   // Toggle PB5
+        - bool high = (PINB & (1 << 0)); // Read input state from PINx register
+      - ESP32 example (also used in my code):
+        - WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0); directly clears the hardware brownout register.
+        - ESP32 also has atomic GPIO set/clear registers (GPIO.out_w1ts / GPIO.out_w1tc) so you don't corrupt other pins in an ISR.
+
+   B. External Sensor / IC Register Configuration (like my MPU6050 code):
+      Many sensors don't need a heavy third-party library—you talk to their internal register map over I2C using the datasheet:
+      - Write register: Wire.beginTransmission(0x68) -> Wire.write(reg) -> Wire.write(val) -> Wire.endTransmission()
+      - Read register:  Wire.beginTransmission(0x68) -> Wire.write(reg) -> Wire.endTransmission(false) -> Wire.requestFrom(0x68, len)
+      - My MPU6050 examples: WHO_AM_I (0x75 == 0x68), PWR_MGMT_1 (0x6B = 0x00 wake up), SMPLRT_DIV (0x19 = 0x07 -> 1 kHz), ACCEL_CONFIG (0x1C = 0x08 -> +/-4 g).
+
+
+Q14. Basic C and Basic Python (Coming from Java — Quick Revision).
+-----------------------------------------------------------------
+A. BASIC C (Most Important for Today's Embedded Interview)
+1. Java vs. C Differences to Remember:
+   - Entry point: #include <stdio.h> and int main(void) { return 0; }
+   - I/O: printf("x = %d\n", x);  |  scanf("%d", &x); (note & for address!)
+   - Strings: No String class. Just char s[] = "hello"; terminated by '\0'. Use <string.h> (strlen, strcmp, strcpy) or snprintf().
+   - Arrays: int a[5] = {1, 2, 3, 4, 5}; — C arrays don't know their own length, so pass (int a[], int n) into functions.
+   - No classes/GC: Use struct { int x; float y; } instead of class; avoid malloc() inside embedded loops.
+
+2. Four Short C Programs They Love Asking on Paper:
+   - Find max in an array:
+     int findMax(const int a[], int n) {
+         int m = a[0];
+         for (int i = 1; i < n; i++) {
+             if (a[i] > m) m = a[i];
+         }
+         return m;
+     }
+
+   - Reverse an array in-place:
+     void reverseArr(int a[], int n) {
+         int l = 0, r = n - 1;
+         while (l < r) {
+             int tmp = a[l]; a[l] = a[r]; a[r] = tmp;
+             l++; r--;
+         }
+     }
+
+   - Check even/odd & count set bits (bitwise):
+     bool isOdd = (n & 1U) != 0;
+     int countBits(uint32_t n) {
+         int c = 0;
+         while (n) { c += (n & 1U); n >>= 1; }
+         return c;
+     }
+
+   - String length without strlen:
+     int myStrlen(const char *s) {
+         int len = 0;
+         while (s[len] != '\0') len++;
+         return len;
+     }
+
+B. BASIC PYTHON (Quick Comparison from Java)
+1. Java vs. Python Differences to Remember:
+   - Blocks use 4-space indentation + ':' instead of '{ }'; no semicolons, no type declarations.
+   - Functions: def add(a, b): return a + b
+   - Lists (like ArrayList): nums = [10, 20, 30]; nums.append(40); nums[-1] is last element; nums[::-1] reverses.
+   - Tuples: coords = (10, 20) — immutable (cannot append/modify), unlike lists.
+   - Dicts (like HashMap): cfg = {"rate": 800}; cfg.get("rate", 0)
+   - Loops: for i in range(5): (0..4) or for x in nums:
+
+2. Three Quick Python Snippets They Might Ask:
+   - Frequency counter (dictionary):
+     counts = {}
+     for item in items:
+         counts[item] = counts.get(item, 0) + 1
+
+   - List comprehension (filter & transform):
+     positives = [x * 2 for x in nums if x > 0]
+
+   - Safe file read + exception handling:
+     try:
+         with open("data.txt", "r") as f:
+             text = f.read()
+     except FileNotFoundError:
+         text = ""
+
+
+Q15. Basic ML (Plain-English Cheat Sheet for Embedded Interviews).
+----------------------------------------------------------------
+1. Supervised vs. Unsupervised Learning:
+   - Supervised: Training data has labels (input -> known output).
+     * Classification -> predicts a discrete label/category (e.g., NORMAL vs MISFIRE vs COOLING_DEGRADATION in AERIS-TWIN).
+     * Regression -> predicts a continuous number (e.g., Remaining Useful Life in seconds in AERIS-TWIN).
+   - Unsupervised: No fault labels—model learns structure or outliers from normal/unlabeled data alone (e.g., Isolation Forest trained only on healthy CWRU data in the vibration monitor).
+
+2. Overfitting & Train/Validation/Test Split:
+   - Overfitting: A model memorizes noise in the training set and fails on new unseen data.
+   - Split: Train set fits the model; Validation set tunes/selects settings; Test set checks final unseen performance.
+   - Note from AERIS-TWIN: For time-series trajectories, we split by whole runs (trajectory-level split) rather than random rows so adjacent timestamps from the same run don't leak across train and test.
+
+3. Feature Extraction & Scaling (StandardScaler):
+   - Feature extraction summarizes raw waveforms (1,024 vibration samples) into compact descriptors (15 time & frequency features like RMS, kurtosis, peak frequency).
+   - StandardScaler shifts features to zero mean and unit variance. Important rule: fit the scaler ONLY on training data, save it, and apply that exact saved scaler at live inference time.
+
+4. Isolation Forest (in 2 sentences):
+   - Unsupervised anomaly detector made of random trees that split features at random thresholds. Outliers/anomalies lie away from normal data and get isolated in fewer splits (shorter path length), so the model flags them (-1 = anomaly, +1 = normal) without needing fault labels.
+
+5. Random Forest (in 2 sentences):
+   - An ensemble of many decision trees trained on random samples/features. For classification, trees vote on the class; for regression, trees average their outputs—making it much less prone to overfitting than a single decision tree.
+
+6. Practical Limitation I Saw (Domain Shift):
+   - An Isolation Forest trained on healthy industrial CWRU bearings doesn't directly match a small brushed RS-775 DC motor's vibration baseline—real deployment needs baseline data collected from the actual target machine.
+
+
+Q16. Every Number in Smart Hospital IoT & Machine Health Monitoring — What It Means and Why.
+------------------------------------------------------------------------------------------
+A. SMART HOSPITAL IoT (Smart-Hospital-IoT)
+- 13 Core-1 tasks:
+  -> 1 watchdogTask + 12 worker tasks (vital, ecg, temp, motion, mqtt, alert, medication, sampling, bed, offline, environment, display) pinned to Core 1 so Core 0 stays dedicated to Wi-Fi/lwIP. Isolates each subsystem's timing/priority instead of one blocking loop().
+- 8 s Hardware TWDT (and 6 s software heartbeat check):
+  -> ESP-IDF hardware watchdog resets the ESP32 at 8 s; watchdogTask flags SYSTEM_DEGRADED at 6 s. Long enough not to false-trigger on 1.5 s TCP stalls or 800 ms DS18B20 conversions, short enough to recover from real hangs.
+- 800 ms DS18B20 conversion (100 ms poll):
+  -> 12-bit DS18B20 conversion takes ~750 ms per datasheet. Polling non-blockingly over 800 ms avoids freezing the scheduler.
+- 10 deg / 45 deg / 90 deg SG90 servo (50 Hz, 500-2400 us):
+  -> 10 deg = sleeping rest (normal); 45 deg = semi-Fowler breathing support (SpO2 88-91%); 90 deg = upright emergency (critical vitals). 50 Hz (20 ms) and 500-2400 us are standard hobby servo PWM control timings.
+- +5 mg/hr/s slew limit & >80 mg/hr GPIO 13 interlock (0-100 mg/hr):
+  -> Caps upward infusion ramps at +5 mg/hr per second to prevent dangerous bolus jumps (while drops apply instantly). Anything >80 mg/hr is treated as a high-risk critical dose requiring physical bedside button confirmation (GPIO 13, 50 ms debounce).
+- 10 Adafruit IO feeds (6 live + 1 events + 3 control):
+  -> Adafruit IO free tier limits accounts to 10 feeds max and 30 data points/min—so 3 medical + 3 facility feeds stream live, alerts/60 s summaries multiplex onto 1 hospital-events feed, and 3 feeds receive remote commands (dosage, bed angle, sampling rate).
+- 60 s / 5 s adaptive sampling:
+  -> Slow 60 s updates save bandwidth/quota when vitals are stable; accelerates to 5 s during warning/critical events (enforced as a safety floor).
+- 64-item RAM offline FIFO (576 B/item = ~36.8 KB, 1,500 ms socket timeout):
+  -> BoundedWiFiClient caps socket stalls at 1,500 ms via select(). On outage (after 10 s boot grace + 5 s hold), up to 64 MQTT messages buffer in SRAM without exhausting the ESP32's ~320 KB usable data RAM; drops newest when full to preserve the earliest fault events.
+
+B. MACHINE HEALTH MONITORING (machine-health-monitoring)
+- 1 kHz (1000 Hz) sampling & +/-4 g range:
+  -> SMPLRT_DIV = 0x07 divides MPU6050's 8 kHz clock to 1,000 Hz (500 Hz Nyquist, capturing low/mid motor vibration harmonics). +/-4 g gives finer resolution (8,192 LSB/g) than +/-8 g or +/-16 g while avoiding clipping from +/-2 g.
+- 1,280 samples (ESP32 @ 1 kHz) -> 1,024 samples (@ 800 Hz):
+  -> Real hardware pivot story: We originally designed around an ADXL345 sampling natively at 800 Hz (1,024 samples = 1.28 s, a clean power-of-2 for FFT), and trained the CWRU model at 800 Hz to match. When the ADXL345 got damaged, we switched to an MPU6050, which divides cleanly to 1,000 Hz instead of 800 Hz. Instead of retraining the entire ML model, we kept the exact 1.28 s window (1,280 samples at 1 kHz) on the ESP32 and let the backend resample 1,000 Hz -> 800 Hz (1,024 samples) so training and inference stayed identical.
+- 10 ms poll & 5-sample I2C burst reads:
+  -> Reading the MPU6050 FIFO every 10 ms (~10 samples) cuts I2C/task overhead ~10x vs 1 ms reads. Capped at 5 samples per I2C read because 5 x 6 bytes = 30 bytes, fitting safely inside ESP32 Wire's 32-byte I2C buffer limit.
+- 15 features (8 time + 7 frequency) & 200 Isolation Forest trees:
+  -> Compresses each 1,024-sample window into amplitude/impulsiveness stats (RMS, kurtosis, crest factor, etc.) and spectral descriptors (peak freq, centroid, entropy) for tree-based anomaly detection.
+- 9-clock I2C recovery & 2 dBm Wi-Fi TX power:
+  -> 9 SCL pulses = 8 data bits + 1 ACK bit to unstick an I2C slave holding SDA LOW after a reset. 2 dBm = ESP32 minimum Wi-Fi TX power to reduce TX current spikes that browned out laptop USB power.
